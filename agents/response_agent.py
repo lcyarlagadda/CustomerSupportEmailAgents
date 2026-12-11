@@ -148,15 +148,23 @@ Customer Email:
 Subject: {subject}
 Body: {body}
 
+Account and documentation context:
+{context}
+
 {format_instructions}
 
 SPECIFIC INSTRUCTIONS:
-- Acknowledge their billing concern and sincerely apologize for any inconvenience
-- Explain that billing matters require direct database access and specialist review
-- Assure them you are escalating to the billing team who will contact them within 24 hours with a resolution
-- Never attempt to look up account details, process refunds, or make billing promises
-- Stay empathetic and reassuring
-- Keep response 150-250 words
+- Acknowledge their billing concern
+- If the context contains CUSTOMER ACCOUNT INFORMATION, answer factual questions (what a charge
+  was for, plan, price, next billing date, usage) directly from it. Quote only values that appear
+  in the context; never invent amounts or dates
+- If no account information is present, say you could not find an account for this email address
+  and ask them to write from the email address on their account. Do not reveal or guess details
+- Refunds, disputed or duplicate charges, failed payments and cancellations need a person: say the
+  request has been passed to the billing team. Do not promise a timeframe or an outcome
+- Never ask for card numbers, passwords or other secrets
+- Stay empathetic and clear
+- Keep response 120-220 words
 
 Write ONLY the email body (no signature):""",
             
