@@ -649,7 +649,8 @@ Return ONLY the sub-questions, one per line:"""
         email_data: Dict[str, Any],
         category: str,
         context: Optional[str] = None,
-        context_docs: Optional[List[Dict[str, Any]]] = None
+        context_docs: Optional[List[Dict[str, Any]]] = None,
+        revision_feedback: Optional[str] = None,
     ) -> str:
         """
         Generate a complete email response.
@@ -659,6 +660,8 @@ Return ONLY the sub-questions, one per line:"""
             category: Email category
             context: Optional pre-formatted context string
             context_docs: Optional list of retrieved documents (will be formatted)
+            revision_feedback: Reviewer feedback on a previous draft; when given, the
+                response is rewritten to address it
             
         Returns:
             Generated email response (without signature)
@@ -695,6 +698,13 @@ Return ONLY the sub-questions, one per line:"""
                 context=context_text,
             )
         
+        if revision_feedback:
+            formatted_prompt += (
+                "\n\nA quality reviewer rejected your previous draft. Write a new reply that "
+                "fixes every point below. Do not repeat the previous draft's mistakes.\n"
+                f"{revision_feedback}\n"
+            )
+
         # Generate response
         raw_response = self.llm.invoke(formatted_prompt)
         

@@ -360,10 +360,18 @@ Extracted feedback/feature:"""
         return state
 
     def generate_response(self, state: SupportState) -> SupportState:
-        """Generate email response (with caching support)."""
-        revision_count = state.get("revision_count", 0)
+        """Generate email response (with caching support).
+
+        A second or later pass through this node is a revision: it is counted here (a
+        LangGraph router cannot update state) and the QA feedback is fed back in.
+        """
         email = state["email"]
         category = state["category"]
+        revision_feedback = None
+        if state.get("draft_response"):
+            state["revision_count"] = state.get("revision_count", 0) + 1
+            revision_feedback = self._format_revision_feedback(state)
+        revision_count = state.get("revision_count", 0)
 
         # Check cache first (only for first attempt, not revisions). Replies built from a
         # customer's own account data are never served from the cache: a fuzzy match could
@@ -391,13 +399,22 @@ Extracted feedback/feature:"""
 
         # Generate response
         response = self.response_agent.generate_response(
-            email_data=email_data, category=category, context=context
+            email_data=email_data, category=category, context=context,
+            revision_feedback=revision_feedback,
         )
 
         final_response = self.response_agent.add_signature(response)
         state["draft_response"] = final_response
 
         return state
+
+    @staticmethod
+    def _format_revision_feedback(state: SupportState) -> str:
+        lines = [f"Previous draft:\n{state.get('draft_response', '')}", "Issues:"]
+        lines += [f"- {issue}" for issue in state.get("qa_issues") or []] or ["- (none listed)"]
+        lines.append("Suggestions:")
+        lines += [f"- {tip}" for tip in state.get("qa_suggestions") or []] or ["- (none listed)"]
+        return "\n".join(lines)
 
     def quality_check(self, state: SupportState) -> SupportState:
         """Perform comprehensive quality and safety check."""
@@ -494,15 +511,15 @@ Extracted feedback/feature:"""
         if state["qa_approved"]:
             return "approved"
 
-        # Check if we can revise
-        revision_count = state.get("revision_count", 0)
-        max_revisions = state.get("max_revisions", 0)
-
-        if revision_count < max_revisions:
-            state["revision_count"] = revision_count + 1
-            return "revise"
-        else:
+        # Responses blocked by safety checks go to a human, never to a rewrite.
+        if state.get("status") == "requires_manual_review":
             return "reject"
+
+        # Routers must not mutate state (LangGraph discards it); generate_response
+        # increments revision_count when it produces a revision.
+        if state.get("revision_count", 0) < state.get("max_revisions", 0):
+            return "revise"
+        return "reject"
 
     # Main execution
 
