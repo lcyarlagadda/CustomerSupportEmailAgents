@@ -365,8 +365,10 @@ Extracted feedback/feature:"""
         email = state["email"]
         category = state["category"]
 
-        # Check cache first (only for first attempt, not revisions)
-        if revision_count == 0 and self.use_cache:
+        # Check cache first (only for first attempt, not revisions). Replies built from a
+        # customer's own account data are never served from the cache: a fuzzy match could
+        # hand one customer's billing details to another.
+        if revision_count == 0 and self.use_cache and not self._uses_customer_data(state):
             cached = self.response_cache.get(
                 email_subject=email.subject,
                 email_body=email.body,
@@ -443,8 +445,10 @@ Extracted feedback/feature:"""
             state["final_response"] = state["draft_response"]
             state["status"] = "completed_approved"
 
-            # Cache the approved response for future use
-            if self.use_cache and state.get("revision_count", 0) == 0:
+            # Cache the approved response for future use. Only documentation-grounded replies
+            # are cacheable; personalized replies (customer database context) are not.
+            if (self.use_cache and state.get("revision_count", 0) == 0
+                    and not self._uses_customer_data(state)):
                 email = state["email"]
                 self.response_cache.set(
                     email_subject=email.subject,
@@ -462,6 +466,14 @@ Extracted feedback/feature:"""
             state["status"] = "requires_manual_review"
 
         return state
+
+    @staticmethod
+    def _uses_customer_data(state: SupportState) -> bool:
+        """True if the reply was (or will be) built from a customer's account record."""
+        return any(
+            isinstance(src, dict) and src.get("type") == "database"
+            for src in state.get("rag_sources") or []
+        )
 
     # Routing functions
 

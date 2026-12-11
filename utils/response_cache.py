@@ -10,12 +10,13 @@ from datetime import datetime, timedelta
 class ResponseCache:
     """Cache system for storing and retrieving common email responses."""
 
-    def __init__(self, cache_file: str = "cache/response_cache.json", ttl_hours: int = 168):
+    def __init__(self, cache_file: str = "cache/response_cache_v2.json", ttl_hours: int = 168):
         """
         Initialize response cache.
 
         Args:
-            cache_file: Path to cache file
+            cache_file: Path to cache file. (v2: earlier cache files could contain
+                personalized billing replies and are intentionally not reused.)
             ttl_hours: Time-to-live for cache entries in hours (default: 168 = 1 week)
         """
         self.cache_file = Path(cache_file)
