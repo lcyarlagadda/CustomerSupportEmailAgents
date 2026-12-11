@@ -1,10 +1,10 @@
 # Product Support Agents - AI Customer Support Automation
 
-A production-ready multi-agent system for automating customer support email responses using LangGraph, RAG (Retrieval-Augmented Generation), and intelligent workflow orchestration.
+A multi-agent system that drafts replies to customer support emails with LangGraph and RAG, sends the safe ones, and holds the rest for a person to approve, edit, rewrite or take over.
 
 ## Overview
 
-This system automatically processes customer support emails through a sophisticated multi-agent workflow. It categorizes inquiries, retrieves relevant information from both product documentation and customer databases, generates personalized responses, and ensures quality before sending.
+Each email is classified, answered from product documentation or the customer's account record, and checked by a QA agent. A review policy then decides whether the reply can go out on its own. Replies that quote account data, touch sensitive topics (legal threats, security, refunds, data deletion), come from an upset customer, or did not clearly pass QA pause the LangGraph run until a reviewer decides, in a terminal (`review.py`) or a small web console (`review_app.py`). Paused runs are stored in SQLite, so nothing is lost when the process restarts.
 
 ## Key Features
 
@@ -15,6 +15,7 @@ This system automatically processes customer support emails through a sophistica
 - **Multi-Agent Workflow** - Four specialized agents (Classifier, Response, Database, QA) orchestrated via LangGraph
 - **Advanced Safety Checks** - PII detection (Presidio), toxic language filtering, and content validation
 - **Quality Assurance** - Built-in review system with automatic revision loop for improved responses
+- **Human Approval Loop** - Risky drafts pause for a person (approve, edit, ask for a rewrite, or take over), with an audit log of every decision
 - **Email Threading** - Replies properly threaded in Gmail conversations
 
 ### Advanced RAG Features
@@ -48,14 +49,57 @@ This system automatically processes customer support emails through a sophistica
 ### LangGraph Workflow
 
 ```
-Email → Classify → Check Database? 
-                     ├─ Yes → Query DB → Generate Response
-                     └─ No → RAG Search → Generate Response
-                              ↓
-                         QA Validation
-                              ↓
-                         Send or Review
+Email → Classify ─┬─ feedback / feature request → log it
+                  ├─ unrelated → skip
+                  └─ Retrieve (account record if sender is authenticated, else docs)
+                        ↓
+                     Draft reply ←──────────────┐ (QA revision, or reviewer asks for a rewrite)
+                        ↓                       │
+                     QA check ──────────────────┤
+                        ↓                       │
+                     Review gate ── needs a person? ── Human review (interrupt) ─┬─ approve / edit → Send
+                        │ no                                                     ├─ rewrite ──────┘
+                        ↓                                                        └─ take over → no reply
+                     Send (at most once, via the sent-replies ledger)
 ```
+
+## Human Review
+
+The review gate (`workflows/review_policy.py`) holds a reply for a person when any of these apply:
+
+| Reason | Why |
+|---|---|
+| QA did not approve, or a safety check blocked it | Never sent unreviewed, in any mode |
+| QA score below 9.0 (QA approves at 8.0) | Borderline drafts get a look |
+| Reply quotes the customer's account record | Wrong numbers here are costly |
+| Customer mentions legal action, a security concern, a refund/dispute/cancellation, or a data deletion request | Sensitive topics are judged from the customer's own words, so a misclassification cannot hide them |
+| Customer sent an SSN or card number, or the email asks for passwords/card numbers | Possible data leak or phishing |
+| Customer is upset (shouting, or several angry words) | Tone matters more than speed |
+| High priority, unsure classification, redacted draft, no source found, or the reply hands over to a team | Someone has to own the follow-up |
+
+`--approval-mode all` holds every reply (useful while the system is new); `none` holds only
+replies QA did not approve. The default is `risky`, the table above.
+
+When a reply is held, the run pauses with LangGraph's `interrupt()` and its state is saved in
+`cache/checkpoints.sqlite3`. The email stays unread and is labelled `AWAITING_APPROVAL` in Gmail.
+A reviewer can then:
+
+- **approve** - send the draft as it is
+- **edit** - send their own text instead
+- **rewrite** - give the model instructions; the new draft goes through QA and comes back for review
+- **take over** (`escalate`) - send nothing; the email is labelled `NEEDS_REVIEW` for a person to answer
+
+```bash
+python review.py                 # walk through the queue
+python review.py list            # what is waiting, and why
+python review.py stats           # approved-unchanged rate, edits, rewrites, time to decision
+streamlit run review_app.py      # the same in a browser (localhost only)
+```
+
+Decisions resume the paused run from where it stopped. Each decision is recorded with the
+reviewer's name, the draft they saw and the text that was sent (`cache/reviews.sqlite3`). If two
+reviewers act on the same reply, only the first decision applies. A low approved-unchanged rate
+shows which categories or prompts need work.
 
 ## Technology Stack
 
@@ -122,8 +166,8 @@ python main.py
 
 ### Process the sample emails (no Gmail needed)
 ```bash
-python main.py
-# Select option 2 to process test emails
+python main.py --mock-emails
+python review.py --mock          # review the replies that were held
 ```
 
 ### Run the tests
@@ -134,8 +178,9 @@ pytest
 
 ### Run with Real Gmail
 ```bash
-python main.py
-# Select option 1 for continuous monitoring
+python main.py                       # process the inbox once
+python main.py --mode continuous     # keep watching it
+python main.py --approval-mode all   # hold every reply for review
 ```
 
 ## Configuration
@@ -205,14 +250,18 @@ ProductSupportAgents/
 │   ├── database_agent.py     # SQLite customer queries
 │   └── qa_agent.py          # Safety & quality validation
 ├── workflows/
-│   └── support_workflow.py   # LangGraph orchestration
+│   ├── support_workflow.py   # LangGraph orchestration (pauses for human review)
+│   ├── review_policy.py      # Which replies need a person, and why
+│   ├── review_service.py     # Approve / edit / rewrite / take over
+│   └── runtime.py            # Wires mailbox, ledger, checkpoints and review queue
 ├── utils/
 │   ├── vector_store.py       # ChromaDB management
 │   ├── groq_loader.py        # Groq API loader
 │   ├── instructor_llm.py     # Structured outputs
 │   ├── email_handler.py      # Gmail API operations
 │   ├── sender_auth.py        # Checks SPF/DKIM/DMARC results for the From address
-│   └── sent_ledger.py        # Makes sure each email gets at most one reply
+│   ├── sent_ledger.py        # Makes sure each email gets at most one reply
+│   └── review_store.py       # Review queue and decision audit log
 ├── data/
 │   ├── product_docs/         # Product documentation (markdown)
 │   └── test_emails/          # Test email JSON files
@@ -220,6 +269,8 @@ ProductSupportAgents/
 │   └── schema_sqlite.sql     # SQLite schema + sample data
 ├── customer_data.db          # SQLite database (auto-created)
 ├── main.py                   # Main execution script
+├── review.py                 # Review held replies in the terminal
+├── review_app.py             # Review console (Streamlit, localhost)
 ├── setup_vectorstore.py      # Vector store initialization
 ├── tests/                    # Offline tests (no LLM, Gmail or vector store needed)
 ├── requirements.txt          # Python dependencies
@@ -261,10 +312,9 @@ ProductSupportAgents/
 
 ### Quality Assurance
 
-Responses are scored 0-10:
-- **8.0-10.0** - Automatically approved and sent
-- **7.0-7.9** - Approved with minor notes
-- **Below 7.0** - Triggers revision or manual review
+Responses are scored 0-10. QA approves a draft at 8.0 or above with no issues; below that the
+draft is revised (up to `--max-revisions`) and then held for a person. With the default approval
+mode, only drafts scoring 9.0 or above that raise none of the review reasons are sent on their own.
 
 ## Performance
 
@@ -342,6 +392,9 @@ API keys and run in about a second. They cover:
 - QA rejects low scores and fails closed when the QA model is unavailable
 - Each email gets at most one reply, even across restarts
 - Prompts never promise a follow-up timeframe
+- Human review: the run pauses, survives a restart, and resumes on approve / edit / rewrite /
+  take over; a second decision on the same reply is refused; the review policy flags the
+  sensitive sample emails and leaves ordinary ones alone
 
 CI runs them on every push and pull request (`.github/workflows/tests.yml`).
 
@@ -442,7 +495,6 @@ account = db.get_customer_by_email("john.doe@example.com")
 - Advanced analytics and reporting
 - CRM system integration
 - Sentiment analysis
-- Automatic escalation rules
 
 ## Safeguards
 
@@ -455,6 +507,8 @@ account = db.get_customer_by_email("john.doe@example.com")
 - **At most one reply per email.** A SQLite ledger (`cache/sent_replies.sqlite3`) records each
   reply. An interrupted send is never retried automatically; it is labelled `NEEDS_REVIEW`.
 - **No promised timeframes.** Escalations say the team has the request, without a deadline.
+- **Risky replies wait for a person.** See [Human Review](#human-review). The review console
+  listens on localhost only; anyone who can open it can send email as the support address.
 
 ## License
 

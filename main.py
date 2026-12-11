@@ -50,7 +50,9 @@ logging.getLogger("transformers").setLevel(logging.ERROR)
 logging.getLogger("sentence_transformers").setLevel(logging.ERROR)
 
 # Configure LangSmith tracing if enabled
-LANGSMITH_ENABLED = os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true"
+# LANGSMITH_TRACING (what env.example sets) and the older LANGCHAIN_TRACING_V2 both turn it on.
+LANGSMITH_ENABLED = any(os.getenv(v, "false").lower() == "true"
+                        for v in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"))
 if LANGSMITH_ENABLED and os.getenv("LANGSMITH_API_KEY"):
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
     os.environ["LANGCHAIN_PROJECT"] = os.getenv("LANGSMITH_PROJECT", "product-support-agents")
@@ -61,21 +63,9 @@ if LANGSMITH_ENABLED and os.getenv("LANGSMITH_API_KEY"):
 # sys.path.insert(0, str(Path(__file__).parent))
 
 from utils.config import validate_config, GMAIL_EMAIL, CHECK_INTERVAL_SECONDS
-from utils.email_handler import GmailHandler, MockEmailHandler
-from workflows.support_workflow import SupportWorkflow
 from utils.metrics import get_tracker, EmailMetrics
-from utils.sent_ledger import SentLedger, deliver_reply, SENT, ALREADY_SENT, IN_DOUBT
-
-# Which emails already got a reply, kept across restarts (see utils/sent_ledger.py).
-_ledger = None
-
-
-def get_ledger(email_handler) -> SentLedger:
-    global _ledger
-    if _ledger is None:
-        # Mock mode replays the same sample emails every run, so keep its ledger in memory.
-        _ledger = SentLedger(":memory:") if isinstance(email_handler, MockEmailHandler) else SentLedger()
-    return _ledger
+from workflows.review_policy import APPROVAL_MODES
+from workflows.runtime import DEFAULT_APPROVAL_MODE, Runtime, build_runtime, update_mailbox
 
 
 def print_banner():
@@ -143,11 +133,19 @@ def print_email_details(email, result, processing_time):
     print("\n" + "=" * 80)
     status = result.get("status", "unknown")
     
-    if status == "completed_approved":
-        if result.get("feedback_saved"):
-            print(" ACTION: Feedback Logged (not sent, just saved)")
-        else:
-            print(" ACTION: EMAIL SENT TO CUSTOMER")
+    if result.get("feedback_saved"):
+        print(" ACTION: Feedback Logged (not sent, just saved)")
+    elif status == "sent":
+        print(" ACTION: EMAIL SENT TO CUSTOMER")
+    elif status == "awaiting_approval":
+        print("  ACTION: WAITING FOR APPROVAL (email NOT sent yet)")
+        for reason in result.get("review_reasons") or []:
+            print(f"   • {reason}")
+        print("  Review it with: python review.py   (or: streamlit run review_app.py)")
+    elif status == "escalated":
+        print("  ACTION: TAKEN OVER BY A PERSON (no automated reply)")
+    elif status == "send_failed":
+        print("  ACTION: SEND FAILED (will retry on the next run)")
     elif status == "requires_manual_review":
         print("  ACTION: FLAGGED FOR MANUAL REVIEW (email NOT sent)")
     elif status == "completed_skipped":
@@ -204,41 +202,27 @@ def detect_escalation(response_text: str) -> bool:
     return any(keyword in response_lower for keyword in escalation_keywords)
 
 
-def process_and_respond(workflow: SupportWorkflow, email_handler: GmailHandler, email) -> dict:
+def process_and_respond(runtime: Runtime, email) -> dict:
     """
-    Process an email and send response if approved.
-    
+    Run an email through the workflow. Safe replies are sent inside the workflow; the rest wait
+    in the review queue (python review.py, or streamlit run review_app.py).
+
     Returns:
         dict: Processing result with status information
     """
     start_time = time.time()
-    ledger = get_ledger(email_handler)
+    email_handler = runtime.handler
 
-    # Never spend a model call on (or reply twice to) an email that was already answered.
-    previous = ledger.status(email.id)
-    if previous == "sent":
+    # Never spend a model call on an email that was already answered (even if its workflow
+    # checkpoint is gone).
+    if runtime.ledger.status(email.id) == "sent":
         print(f"Email {email.id} was already answered; marking it read")
         email_handler.mark_as_read(email.id)
         return {"status": "already_replied", "email_sent": False}
-    if previous == "sending":
-        print(f"Email {email.id}: an earlier reply attempt was interrupted; leaving it for review")
-        if hasattr(email_handler, "add_label"):
-            email_handler.add_label(email.id, "NEEDS_REVIEW")
-        return {"status": "requires_manual_review", "email_sent": False}
 
-    # Add LangSmith metadata if enabled
-    if LANGSMITH_ENABLED:
-        try:
-            from langsmith import traceable
-            from langsmith.run_helpers import get_current_run_tree
-        except ImportError:
-            pass
-    
-    # Process email
-    result = workflow.process_email(email)
+    result = runtime.workflow.process_email(email)
     processing_time = time.time() - start_time
-    
-    # Create metrics
+
     metrics = EmailMetrics(
         email_id=email.id,
         category=result.get("category", "unknown"),
@@ -250,83 +234,18 @@ def process_and_respond(workflow: SupportWorkflow, email_handler: GmailHandler, 
         docs_retrieved=len(result.get("rag_sources", [])),
         status=result.get("status", "unknown")
     )
-    
-    # Track metrics
     get_tracker().add_email_metrics(metrics)
-    
-    # Add metadata to LangSmith trace
-    if LANGSMITH_ENABLED:
-        try:
-            run = get_current_run_tree()
-            if run:
-                run.metadata.update({
-                    "email_id": email.id,
-                    "email_sender": email.sender,
-                    "email_subject": email.subject,
-                    "category": result.get("category"),
-                    "priority": result.get("priority"),
-                    "qa_score": result.get("qa_score", 0),
-                    "qa_approved": result.get("qa_approved", False),
-                    "processing_time_seconds": processing_time,
-                    "docs_retrieved": len(result.get("rag_sources", [])),
-                    "status": result.get("status"),
-                    "revision_count": result.get("revision_count", 0),
-                    "needs_review": result.get("status") == "requires_manual_review"
-                })
-        except Exception:
-            pass  # Silently fail if LangSmith is not available
-    
-    # Print details
+
     print_email_details(email, result, processing_time)
-    
-    # Handle based on status
-    email_sent = False
-    
-    if result["status"] == "completed_skipped":
-        email_handler.mark_as_read(email.id)
-        result["email_sent"] = False
-        return result
 
-    if result["status"] == "error":
-        result["email_sent"] = False
-        return result
-
-    if result["status"] == "requires_manual_review":
-        if hasattr(email_handler, "add_label"):
-            email_handler.add_label(email.id, "NEEDS_REVIEW")
-        result["email_sent"] = False
-        return result
-
-    if result["status"] == "completed_approved" and result.get("final_response"):
-        final_response = result["final_response"]
-        is_escalation = detect_escalation(final_response)
-
-        if not result.get("feedback_saved"):
-            outcome = deliver_reply(email_handler, ledger, email, final_response)
-            email_sent = outcome == SENT
-            if outcome not in (SENT, ALREADY_SENT):
-                # FAILED: Gmail rejected it, leave the email unread so the next run retries.
-                # IN_DOUBT: it may have gone out; a person checks the thread instead of a resend.
-                print(f"Reply to {email.id} not sent ({outcome})")
-                if outcome == IN_DOUBT and hasattr(email_handler, "add_label"):
-                    email_handler.add_label(email.id, "NEEDS_REVIEW")
-                result["email_sent"] = False
-                result["delivery"] = outcome
-                return result
-
-        if is_escalation:
-            if hasattr(email_handler, "add_label"):
-                email_handler.add_label(email.id, "NEEDS_REVIEW")
-            else:
-                email_handler.mark_as_read(email.id)
-        else:
-            email_handler.mark_as_read(email.id)
-    
-    result["email_sent"] = email_sent
+    status = result.get("status")
+    follow_up = status == "sent" and detect_escalation(result.get("final_response", ""))
+    update_mailbox(email_handler, email.id, result, follow_up=follow_up)
+    result["email_sent"] = status == "sent" and result.get("delivery") == "sent"
     return result
 
 
-def run_continuous_monitoring(workflow: SupportWorkflow, email_handler: GmailHandler):
+def run_continuous_monitoring(runtime: Runtime):
     """Run continuous email monitoring."""
     print("Starting continuous email monitoring...")
     print("Press Ctrl+C to stop\n")
@@ -335,7 +254,7 @@ def run_continuous_monitoring(workflow: SupportWorkflow, email_handler: GmailHan
 
     try:
         while True:
-            new_emails = email_handler.check_new_emails()
+            new_emails = runtime.handler.check_new_emails()
 
             if new_emails:
                 print(f"\nFound {len(new_emails)} new email(s)\n")
@@ -344,7 +263,7 @@ def run_continuous_monitoring(workflow: SupportWorkflow, email_handler: GmailHan
                     processed_count += 1
                     print(f"\nProcessing Email #{processed_count}")
 
-                    process_and_respond(workflow, email_handler, email)
+                    process_and_respond(runtime, email)
 
                     time.sleep(2)
             else:
@@ -362,11 +281,11 @@ def run_continuous_monitoring(workflow: SupportWorkflow, email_handler: GmailHan
         print("Goodbye\n")
 
 
-def run_batch_processing(workflow: SupportWorkflow, email_handler: GmailHandler):
+def run_batch_processing(runtime: Runtime):
     """Process all current emails once and exit."""
     print("Running batch processing mode...\n")
 
-    emails = email_handler.check_new_emails()
+    emails = runtime.handler.check_new_emails()
 
     if not emails:
         print("No new emails to process.\n")
@@ -378,6 +297,7 @@ def run_batch_processing(workflow: SupportWorkflow, email_handler: GmailHandler)
     results_summary = {
         "total": len(emails),
         "sent": 0,
+        "awaiting_approval": 0,
         "manual_review": 0,
         "skipped": 0,
         "errors": 0,
@@ -386,14 +306,16 @@ def run_batch_processing(workflow: SupportWorkflow, email_handler: GmailHandler)
 
     for i, email in enumerate(emails, 1):
         print(f"\n[{i}/{len(emails)}]")
-        result = process_and_respond(workflow, email_handler, email)
+        result = process_and_respond(runtime, email)
         
         # Track status
         if result.get("email_sent"):
             results_summary["sent"] += 1
         elif result.get("feedback_saved"):
             results_summary["feedback_saved"] += 1
-        elif result.get("status") == "requires_manual_review":
+        elif result.get("status") == "awaiting_approval":
+            results_summary["awaiting_approval"] += 1
+        elif result.get("status") in ("requires_manual_review", "escalated"):
             results_summary["manual_review"] += 1
         elif result.get("status") == "completed_skipped":
             results_summary["skipped"] += 1
@@ -410,6 +332,7 @@ def run_batch_processing(workflow: SupportWorkflow, email_handler: GmailHandler)
     print(f"Total Emails Processed: {results_summary['total']}")
     print(f"Emails Sent: {results_summary['sent']}")
     print(f"Feedback Saved: {results_summary['feedback_saved']}")
+    print(f"Awaiting Approval: {results_summary['awaiting_approval']}")
     print(f"Manual Review: {results_summary['manual_review']}")
     print(f"Skipped: {results_summary['skipped']}")
     print(f"Errors: {results_summary['errors']}")
@@ -438,6 +361,13 @@ def main():
         help="Maximum number of response revisions (default: 2)",
     )
     parser.add_argument(
+        "--approval-mode",
+        choices=APPROVAL_MODES,
+        default=DEFAULT_APPROVAL_MODE,
+        help="Which replies a person approves before sending: all, risky (default) or none. "
+             "Replies QA rejects always wait for a person.",
+    )
+    parser.add_argument(
         "--mock-emails",
         action="store_true",
         help="Use mock emails instead of real Gmail (useful for testing/Colab)",
@@ -459,13 +389,13 @@ def main():
     try:
         print("Initializing support system...")
 
-        # Choose email handler based on mode
-        if args.mock_emails:
-            email_handler = MockEmailHandler(GMAIL_EMAIL)
-        else:
-            email_handler = GmailHandler(GMAIL_EMAIL)
-
-        workflow = SupportWorkflow(max_revisions=args.max_revisions)
+        runtime = build_runtime(
+            mock=args.mock_emails,
+            max_revisions=args.max_revisions,
+            approval_mode=args.approval_mode,
+            reset_demo=True,  # sample emails reuse the same ids, so each demo run starts fresh
+        )
+        print(f"Approval mode: {args.approval_mode}")
         print("System initialized\n")
     except Exception as e:
         print(f"Initialization error: {e}\n")
@@ -476,9 +406,9 @@ def main():
 
     try:
         if args.mode == "continuous":
-            run_continuous_monitoring(workflow, email_handler)
+            run_continuous_monitoring(runtime)
         else:
-            run_batch_processing(workflow, email_handler)
+            run_batch_processing(runtime)
     except Exception as e:
         print(f"\nError: {e}\n")
         import traceback

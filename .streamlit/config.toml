@@ -1,0 +1,7 @@
+# The review console can send email as the support address: keep it on this machine.
+[server]
+address = "localhost"
+headless = true
+
+[browser]
+gatherUsageStats = false
