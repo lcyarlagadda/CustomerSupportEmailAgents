@@ -629,7 +629,7 @@ class GmailHandler:
         # Return space-separated string
         return " ".join(ref_list) if ref_list else normalized_msg_id
 
-    def send_reply(self, email: Email, reply_body: str, subject: str = None):
+    def send_reply(self, email: Email, reply_body: str, subject: str = None) -> Optional[str]:
         """
         Send a reply via Gmail API as part of the original thread.
 
@@ -637,6 +637,10 @@ class GmailHandler:
             email: Original email to reply to
             reply_body: Body of the reply (should be properly formatted)
             subject: Optional subject (defaults to Re: original subject)
+
+        Returns:
+            The id of the sent message, or None if Gmail rejected it. Other errors are raised,
+            because the message may or may not have been sent.
         """
         try:
             # Handle subject line - avoid duplicate "Re:" prefixes
@@ -711,11 +715,12 @@ class GmailHandler:
             )
 
             print(f"Email sent successfully (ID: {sent_message['id']})")
+            return sent_message["id"]
 
         except HttpError as error:
+            # Gmail answered with an error, so the message was not sent.
             print(f"Error sending email: {error}")
-        except Exception as e:
-            print(f"Error creating email: {e}")
+            return None
 
     def get_email_by_id(self, email_id: str) -> Email:
         """
@@ -883,6 +888,7 @@ class MockEmailHandler:
         to_email = email.sender
         if "<" in to_email:
             to_email = to_email.split("<")[1].split(">")[0]
+        return f"mock-reply-{email.id}"
 
 
     def mark_as_read(self, email_id: str) -> bool:
