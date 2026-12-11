@@ -89,9 +89,10 @@ def make_workflow(tmp_path, monkeypatch):
 JOHN = SimpleNamespace(customer_id="CUST-1", name="John Doe")
 
 
-def billing_email(sender, n=""):
+def billing_email(sender, n="", verified=True):
     return Email(id=f"e{n}", sender=sender, subject="Question about my recent charge",
-                 body="Hi, what was the $49.99 charge on my card for, and when is my next billing date? Thanks")
+                 body="Hi, what was the $49.99 charge on my card for, and when is my next billing date? Thanks",
+                 sender_verified=verified)
 
 
 # --- Bug 1: personalized replies must never be cached or served to someone else ---------
@@ -164,3 +165,12 @@ def test_billing_reply_and_qa_both_see_account_context(make_workflow):
     wf.process_email(billing_email("john@example.com"))
     assert "CUSTOMER ACCOUNT INFORMATION" in responder.generations[0]["context"]
     assert "CUSTOMER ACCOUNT INFORMATION" in qa.calls[0]["context"]
+
+
+# --- Account data needs an authenticated sender -----------------------------------------------
+
+def test_unauthenticated_sender_gets_no_account_data(make_workflow):
+    wf, responder = make_workflow(category="billing", accounts={"john@example.com": JOHN})
+    result = wf.process_email(billing_email("john@example.com", verified=False))  # forged From
+    assert all(src.get("type") != "database" for src in result["rag_sources"])
+    assert "CUSTOMER ACCOUNT INFORMATION" not in responder.generations[0]["context"]

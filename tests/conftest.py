@@ -37,6 +37,7 @@ class Email:
     body: str
     received_at: datetime = datetime(2026, 1, 1)
     thread_id: str = None
+    sender_verified: bool = False
 
 
 def _no_llm(*args, **kwargs):
