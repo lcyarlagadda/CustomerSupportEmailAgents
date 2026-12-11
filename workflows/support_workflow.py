@@ -421,6 +421,7 @@ Extracted feedback/feature:"""
             generated_response=state["draft_response"],
             category=state["category"],
             priority=state["priority"],
+            context=state.get("rag_context", ""),
         )
 
         # Store QA results
