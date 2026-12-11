@@ -64,6 +64,18 @@ from utils.config import validate_config, GMAIL_EMAIL, CHECK_INTERVAL_SECONDS
 from utils.email_handler import GmailHandler, MockEmailHandler
 from workflows.support_workflow import SupportWorkflow
 from utils.metrics import get_tracker, EmailMetrics
+from utils.sent_ledger import SentLedger, deliver_reply, SENT, ALREADY_SENT, IN_DOUBT
+
+# Which emails already got a reply, kept across restarts (see utils/sent_ledger.py).
+_ledger = None
+
+
+def get_ledger(email_handler) -> SentLedger:
+    global _ledger
+    if _ledger is None:
+        # Mock mode replays the same sample emails every run, so keep its ledger in memory.
+        _ledger = SentLedger(":memory:") if isinstance(email_handler, MockEmailHandler) else SentLedger()
+    return _ledger
 
 
 def print_banner():
@@ -200,7 +212,20 @@ def process_and_respond(workflow: SupportWorkflow, email_handler: GmailHandler, 
         dict: Processing result with status information
     """
     start_time = time.time()
-    
+    ledger = get_ledger(email_handler)
+
+    # Never spend a model call on (or reply twice to) an email that was already answered.
+    previous = ledger.status(email.id)
+    if previous == "sent":
+        print(f"Email {email.id} was already answered; marking it read")
+        email_handler.mark_as_read(email.id)
+        return {"status": "already_replied", "email_sent": False}
+    if previous == "sending":
+        print(f"Email {email.id}: an earlier reply attempt was interrupted; leaving it for review")
+        if hasattr(email_handler, "add_label"):
+            email_handler.add_label(email.id, "NEEDS_REVIEW")
+        return {"status": "requires_manual_review", "email_sent": False}
+
     # Add LangSmith metadata if enabled
     if LANGSMITH_ENABLED:
         try:
@@ -277,8 +302,17 @@ def process_and_respond(workflow: SupportWorkflow, email_handler: GmailHandler, 
         is_escalation = detect_escalation(final_response)
 
         if not result.get("feedback_saved"):
-            email_handler.send_reply(email=email, reply_body=final_response)
-            email_sent = True
+            outcome = deliver_reply(email_handler, ledger, email, final_response)
+            email_sent = outcome == SENT
+            if outcome not in (SENT, ALREADY_SENT):
+                # FAILED: Gmail rejected it, leave the email unread so the next run retries.
+                # IN_DOUBT: it may have gone out; a person checks the thread instead of a resend.
+                print(f"Reply to {email.id} not sent ({outcome})")
+                if outcome == IN_DOUBT and hasattr(email_handler, "add_label"):
+                    email_handler.add_label(email.id, "NEEDS_REVIEW")
+                result["email_sent"] = False
+                result["delivery"] = outcome
+                return result
 
         if is_escalation:
             if hasattr(email_handler, "add_label"):

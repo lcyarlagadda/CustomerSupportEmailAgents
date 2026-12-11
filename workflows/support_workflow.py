@@ -173,7 +173,12 @@ class SupportWorkflow:
         enhanced_queries = {}
 
         # Check database first for billing/membership queries
-        if self.database_agent.should_check_database(category, email.body):
+        if not getattr(email, "sender_verified", False) and self.database_agent.should_check_database(category, email.body):
+            # The From header was not authenticated (no DMARC/DKIM/SPF pass for that domain),
+            # so it could be forged. Do not look the address up; the reply asks the customer
+            # to write from their account address instead.
+            print(f"[Workflow] Sender {email.sender} not authenticated; skipping account lookup")
+        elif self.database_agent.should_check_database(category, email.body):
             print(f"\n[Workflow] Category '{category}' requires database check")
             account = self.database_agent.get_customer_by_email(email.sender)
             

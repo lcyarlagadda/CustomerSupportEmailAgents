@@ -19,6 +19,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from utils.config import GMAIL_CREDENTIALS_FILE, GMAIL_TOKEN_FILE
+from utils.sender_auth import is_sender_authenticated
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 
@@ -50,6 +51,9 @@ class Email:
     body: str
     received_at: datetime
     thread_id: str = None
+    # True only when Gmail's SPF/DKIM/DMARC result shows the From address is genuine.
+    # Account data is looked up by sender address, so it must not be released otherwise.
+    sender_verified: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert email to dictionary."""
@@ -60,6 +64,7 @@ class Email:
             "body": self.body,
             "received_at": self.received_at.isoformat(),
             "thread_id": self.thread_id,
+            "sender_verified": self.sender_verified,
         }
 
 
@@ -214,6 +219,7 @@ class GmailHandler:
                         body=body,
                         received_at=received_at,
                         thread_id=thread_id,
+                        sender_verified=is_sender_authenticated(headers, sender),
                     )
 
                     emails.append(email)
@@ -539,6 +545,7 @@ class GmailHandler:
                         body=body,
                         received_at=received_at,
                         thread_id=thread_id,
+                        sender_verified=is_sender_authenticated(headers, sender),
                     )
 
                     emails.append(email)
@@ -622,7 +629,7 @@ class GmailHandler:
         # Return space-separated string
         return " ".join(ref_list) if ref_list else normalized_msg_id
 
-    def send_reply(self, email: Email, reply_body: str, subject: str = None):
+    def send_reply(self, email: Email, reply_body: str, subject: str = None) -> Optional[str]:
         """
         Send a reply via Gmail API as part of the original thread.
 
@@ -630,6 +637,10 @@ class GmailHandler:
             email: Original email to reply to
             reply_body: Body of the reply (should be properly formatted)
             subject: Optional subject (defaults to Re: original subject)
+
+        Returns:
+            The id of the sent message, or None if Gmail rejected it. Other errors are raised,
+            because the message may or may not have been sent.
         """
         try:
             # Handle subject line - avoid duplicate "Re:" prefixes
@@ -704,11 +715,12 @@ class GmailHandler:
             )
 
             print(f"Email sent successfully (ID: {sent_message['id']})")
+            return sent_message["id"]
 
         except HttpError as error:
+            # Gmail answered with an error, so the message was not sent.
             print(f"Error sending email: {error}")
-        except Exception as e:
-            print(f"Error creating email: {e}")
+            return None
 
     def get_email_by_id(self, email_id: str) -> Email:
         """
@@ -808,6 +820,8 @@ class MockEmailHandler:
                     subject=data["subject"],
                     body=data["body"],
                     received_at=datetime.now(),
+                    # Local sample files stand in for mail that passed DMARC.
+                    sender_verified=data.get("sender_verified", True),
                 )
                 emails.append(email)
             except Exception as e:
@@ -827,6 +841,7 @@ class MockEmailHandler:
                 subject="Can't login to my account",
                 body="Hi TaskFlow Support,\n\nI'm having trouble logging into my account. Can you help?\n\nThanks,\nJohn",
                 received_at=datetime(2024, 1, 15, 9, 30, 0),
+                sender_verified=True,
             )
         ]
 
@@ -873,6 +888,7 @@ class MockEmailHandler:
         to_email = email.sender
         if "<" in to_email:
             to_email = to_email.split("<")[1].split(">")[0]
+        return f"mock-reply-{email.id}"
 
 
     def mark_as_read(self, email_id: str) -> bool:
