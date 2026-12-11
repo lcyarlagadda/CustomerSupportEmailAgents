@@ -1,16 +1,25 @@
-"""AI Agents for customer support automation."""
+"""AI Agents for customer support automation.
 
-from agents.classifier import EmailClassifierAgent, EmailClassification
-from agents.response_agent import ResponseAgent
-from agents.qa_agent import QAAgent, QAResult
-from agents.database_agent import DatabaseAgent, get_database_agent
+Exports are loaded on first use, so importing one light module (e.g. agents.qa_agent) does not pull
+in every model client.
+"""
 
-__all__ = [
-    "EmailClassifierAgent",
-    "EmailClassification",
-    "ResponseAgent",
-    "QAAgent",
-    "QAResult",
-    "DatabaseAgent",
-    "get_database_agent",
-]
+from importlib import import_module
+
+_EXPORTS = {
+    "EmailClassifierAgent": "agents.classifier",
+    "EmailClassification": "agents.classifier",
+    "ResponseAgent": "agents.response_agent",
+    "QAAgent": "agents.qa_agent",
+    "QAResult": "agents.qa_agent",
+    "DatabaseAgent": "agents.database_agent",
+    "get_database_agent": "agents.database_agent",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        return getattr(import_module(_EXPORTS[name]), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,13 +1,23 @@
-"""Utility modules for customer support automation."""
+"""Utility modules for customer support automation.
 
-from utils.config import validate_config
-from utils.email_handler import Email, GmailHandler
-from utils.vector_store import VectorStoreManager, retrieve_context
+Exports are loaded on first use, so importing one light module (e.g. utils.review_store) does not pull
+in Gmail, ChromaDB and the embedding model.
+"""
 
-__all__ = [
-    "validate_config",
-    "Email",
-    "GmailHandler",
-    "VectorStoreManager",
-    "retrieve_context",
-]
+from importlib import import_module
+
+_EXPORTS = {
+    "validate_config": "utils.config",
+    "Email": "utils.email_handler",
+    "GmailHandler": "utils.email_handler",
+    "VectorStoreManager": "utils.vector_store",
+    "retrieve_context": "utils.vector_store",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        return getattr(import_module(_EXPORTS[name]), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
