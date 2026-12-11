@@ -120,28 +120,16 @@ python main.py
 
 ## Quick Start
 
-### Option 1: Demo Web UI (Recommended for Testing)
-```bash
-streamlit run demo_ui.py
-```
-Opens a web interface where you can:
-- Paste any email content
-- See real-time processing with logs
-- Test database integration
-- View classification and response
-- Load sample emails with one click
-
-See [DEMO_UI_GUIDE.md](DEMO_UI_GUIDE.md) for details.
-
-### Option 2: Command Line
+### Process the sample emails (no Gmail needed)
 ```bash
 python main.py
 # Select option 2 to process test emails
 ```
 
-### Test Database Integration
+### Run the tests
 ```bash
-python test_database.py
+pip install -r requirements-test.txt
+pytest
 ```
 
 ### Run with Real Gmail
@@ -180,7 +168,7 @@ The SQLite database is created automatically with sample data on first run:
 - Sample customer: `john.doe@example.com`
 - Includes: subscription, payment history, usage data, invoices
 
-To add your own customer data, see `test_database.py` for examples.
+To add your own customer data, edit `database/schema_sqlite.sql` (schema and sample rows).
 
 ### Available Groq Models
 
@@ -222,7 +210,9 @@ ProductSupportAgents/
 │   ├── vector_store.py       # ChromaDB management
 │   ├── groq_loader.py        # Groq API loader
 │   ├── instructor_llm.py     # Structured outputs
-│   └── email_handler.py      # Gmail API operations
+│   ├── email_handler.py      # Gmail API operations
+│   ├── sender_auth.py        # Checks SPF/DKIM/DMARC results for the From address
+│   └── sent_ledger.py        # Makes sure each email gets at most one reply
 ├── data/
 │   ├── product_docs/         # Product documentation (markdown)
 │   └── test_emails/          # Test email JSON files
@@ -230,9 +220,10 @@ ProductSupportAgents/
 │   └── schema_sqlite.sql     # SQLite schema + sample data
 ├── customer_data.db          # SQLite database (auto-created)
 ├── main.py                   # Main execution script
-├── test_database.py          # Database integration tests
 ├── setup_vectorstore.py      # Vector store initialization
-└── requirements.txt          # Python dependencies
+├── tests/                    # Offline tests (no LLM, Gmail or vector store needed)
+├── requirements.txt          # Python dependencies
+└── requirements-test.txt     # Minimal dependencies for the tests
 ```
 
 ## Usage
@@ -325,7 +316,7 @@ conn = sqlite3.connect('customer_data.db')
 cursor = conn.cursor()
 
 # Add customer, subscription, payment data
-# See test_database.py for examples
+# See database/schema_sqlite.sql for the tables
 
 conn.commit()
 conn.close()
@@ -337,17 +328,22 @@ Modify QA agent approval logic in `agents/qa_agent.py`
 
 ## Testing
 
-### Run Database Tests
+### Run the test suite
 ```bash
-python test_database.py
+pip install -r requirements-test.txt
+pytest
 ```
 
-This will test:
-- Database connection and initialization
-- Customer data queries (with logging)
-- Billing query end-to-end (shows database check in action)
-- Account status query
-- RAG fallback for non-database queries
+The tests run the real LangGraph workflow and QA agent with stubbed models, so they need no
+API keys and run in about a second. They cover:
+- Revision loop (rewrites get QA feedback; the loop ends in manual review instead of a recursion error)
+- Replies built from account data are never cached or served to another sender
+- Account data is only looked up for authenticated senders
+- QA rejects low scores and fails closed when the QA model is unavailable
+- Each email gets at most one reply, even across restarts
+- Prompts never promise a follow-up timeframe
+
+CI runs them on every push and pull request (`.github/workflows/tests.yml`).
 
 ### Test with Sample Emails
 ```bash
@@ -405,7 +401,6 @@ account = db.get_customer_by_email("john.doe@example.com")
 ### Database Issues
 - Database auto-creates on first run
 - Check if `customer_data.db` file exists
-- Run `python test_database.py` to verify setup
 
 ### Vector Store Errors
 - Reinitialize: `python setup_vectorstore.py`
@@ -449,9 +444,21 @@ account = db.get_customer_by_email("john.doe@example.com")
 - Sentiment analysis
 - Automatic escalation rules
 
+## Safeguards
+
+- **Account data needs an authenticated sender.** Gmail's SPF/DKIM/DMARC result for the From
+  domain must pass before the sender's account is looked up; otherwise the reply asks them to
+  write from their account address.
+- **Personal replies are never cached.** Only documentation-based replies go into the response cache.
+- **QA fails closed.** A reply needs a QA score of at least 8/10 and no issues; if the QA model
+  errors, the email goes to manual review instead of being sent.
+- **At most one reply per email.** A SQLite ledger (`cache/sent_replies.sqlite3`) records each
+  reply. An interrupted send is never retried automatically; it is labelled `NEEDS_REVIEW`.
+- **No promised timeframes.** Escalations say the team has the request, without a deadline.
+
 ## License
 
-MIT License - see LICENSE file for details
+MIT License - see [LICENSE](LICENSE)
 
 ## Acknowledgments
 

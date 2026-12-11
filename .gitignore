@@ -45,8 +45,6 @@ logs/
 *.log
 feedback_logs/
 
-*.md
-
 # Vector Store
 vectorstore/
 
