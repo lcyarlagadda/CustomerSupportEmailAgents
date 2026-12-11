@@ -192,68 +192,60 @@ class SupportWorkflow:
             else:
                 print(f"[Workflow] Customer not found in database, falling back to documentation")
 
-        # For product inquiries, use RAG heavily
-        if category == "product_inquiry":
-            # Quick answer for feedback/feature requests (no retrieval needed)
-            response_result = self.response_agent.generate_response(
-                email_data={"sender": email.sender, "subject": email.subject, "body": email.body},
-                category=category,
-                context=None
-            )
-            state["rag_context"] = response_result
-            state["rag_sources"] = []
+        # Every category that reaches this node is answered from retrieved documentation.
+        # (Product inquiries used to skip retrieval: a reply was generated with no context
+        # and then passed off as "context" for a second generation.)
+        # Use parallel retrieval for subject and body separately (faster)
+        if self.use_parallel:
+            tasks = [
+                {
+                    "func": self.response_agent.retrieve_context,
+                    "args": (email.subject,),
+                    "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
+                },
+                {
+                    "func": self.response_agent.retrieve_context,
+                    "args": (email.body,),
+                    "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
+                },
+            ]
+            results = self.parallel_executor.run_parallel(tasks)
+            
+            # Extract query info
+            if results[0]:
+                enhanced_queries["subject"] = results[0][0].get("query_info", {})
+            if results[1]:
+                enhanced_queries["body"] = results[1][0].get("query_info", {})
+            
+            # Combine results
+            docs = results[0] + results[1]
+            # Remove duplicates by content
+            seen = set()
+            unique_docs = []
+            for doc in docs:
+                if doc["content"] not in seen:
+                    seen.add(doc["content"])
+                    unique_docs.append(doc)
+            docs = unique_docs[:2]  # Keep top 2
         else:
-            # Use parallel retrieval for subject and body separately (faster)
-            if self.use_parallel:
-                tasks = [
-                    {
-                        "func": self.response_agent.retrieve_context,
-                        "args": (email.subject,),
-                        "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
-                    },
-                    {
-                        "func": self.response_agent.retrieve_context,
-                        "args": (email.body,),
-                        "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
-                    },
-                ]
-                results = self.parallel_executor.run_parallel(tasks)
-                
-                # Extract query info
-                if results[0]:
-                    enhanced_queries["subject"] = results[0][0].get("query_info", {})
-                if results[1]:
-                    enhanced_queries["body"] = results[1][0].get("query_info", {})
-                
-                # Combine results
-                docs = results[0] + results[1]
-                # Remove duplicates by content
-                seen = set()
-                unique_docs = []
-                for doc in docs:
-                    if doc["content"] not in seen:
-                        seen.add(doc["content"])
-                        unique_docs.append(doc)
-                docs = unique_docs[:2]  # Keep top 2
-            else:
-                docs = self.response_agent.retrieve_context(
-                    email.subject + " " + email.body,
-                    k=2,
-                    category=category,
-                    email_subject=email.subject
-                )
-                
-                # Extract query info
-                if docs:
-                    enhanced_queries["combined"] = docs[0].get("query_info", {})
-
+            docs = self.response_agent.retrieve_context(
+                email.subject + " " + email.body,
+                k=2,
+                category=category,
+                email_subject=email.subject
+            )
+            
+            # Extract query info
             if docs:
-                context = "\n\n".join([doc["content"] for doc in docs])
-                state["rag_context"] = context
-                state["rag_sources"] = docs
-            else:
-                state["rag_context"] = ""
-                state["rag_sources"] = []
+                enhanced_queries["combined"] = docs[0].get("query_info", {})
+
+        if docs:
+            context = "\n\n".join([doc["content"] for doc in docs])
+            state["rag_context"] = context
+            state["rag_sources"] = docs
+        else:
+            state["rag_context"] = ""
+            state["rag_sources"] = []
         
         # Store enhanced queries in state
         state["enhanced_queries"] = enhanced_queries

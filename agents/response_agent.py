@@ -480,12 +480,12 @@ Return ONLY the sub-questions, one per line:"""
         if category:
             category_map = {
                 "technical_support": "technical",
-                "product_inquiry": "general",
+                "product_inquiry": None,  # product questions span every doc (pricing, features, integrations)
                 "billing": "billing",
                 "integration": "integration",
             }
             doc_category = category_map.get(category, category)
-            filter_dict = {"category": doc_category}
+            filter_dict = {"category": doc_category} if doc_category else None
         
         # Step 3: Retrieve documents
         initial_k = k * 3 if self.use_reranking and self.reranker else k
@@ -559,12 +559,12 @@ Return ONLY the sub-questions, one per line:"""
                 if category:
                     category_map = {
                         "technical_support": "technical",
-                        "product_inquiry": "general",
+                        "product_inquiry": None,  # product questions span every doc (pricing, features, integrations)
                         "billing": "billing",
                         "integration": "integration",
                     }
                     doc_category = category_map.get(category, category)
-                    filter_dict = {"category": doc_category}
+                    filter_dict = {"category": doc_category} if doc_category else None
                 
                 # Retrieve
                 try:
@@ -679,7 +679,8 @@ Return ONLY the sub-questions, one per line:"""
             # Format documents into context
             context_text = self._format_context_from_docs(context_docs)
         else:
-            context_text = "No additional context provided. Use your general knowledge of TaskFlow Pro."
+            context_text = ("No relevant documentation was found. Do not guess features, prices or steps: "
+                            "say you are checking with the team and will follow up.")
         
         # Format prompt with data
         if "{format_instructions}" in prompt:
