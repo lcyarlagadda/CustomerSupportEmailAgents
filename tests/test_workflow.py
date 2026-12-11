@@ -74,13 +74,15 @@ class FakeDB:
 def make_workflow(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # the response cache file lives under ./cache
 
-    def _make(category="technical_support", qa=None, accounts=None, max_revisions=0):
+    def _make(category="technical_support", qa=None, accounts=None, max_revisions=0,
+              approval_mode="none", **workflow_kwargs):
         responder = FakeResponder()
         monkeypatch.setattr(sw, "EmailClassifierAgent", lambda: FakeClassifier(category))
         monkeypatch.setattr(sw, "ResponseAgent", lambda **kw: responder)
         monkeypatch.setattr(sw, "QAAgent", lambda: qa or FakeQA((True, 9.0, [])))
         monkeypatch.setattr(sw, "get_database_agent", lambda: FakeDB(accounts or {}))
-        wf = sw.SupportWorkflow(max_revisions=max_revisions, use_parallel=True, use_cache=True)
+        wf = sw.SupportWorkflow(max_revisions=max_revisions, use_parallel=True, use_cache=True,
+                                approval_mode=approval_mode, **workflow_kwargs)
         return wf, responder
 
     return _make
@@ -142,7 +144,8 @@ def test_revisions_stop_at_the_limit(make_workflow, max_revisions):
     qa = FakeQA((False, 5.0, ["wrong"]))  # never approves
     wf, responder = make_workflow(qa=qa, max_revisions=max_revisions)
     result = wf.process_email(Email(id="r2", sender="a@x.com", subject="Sync", body="Sync is broken"))
-    assert result["status"] == "requires_manual_review"
+    # a draft QA never approved is not sent: it waits for a person, whatever the approval mode
+    assert result["status"] == "awaiting_approval"
     assert len(responder.generations) == max_revisions + 1
 
 
