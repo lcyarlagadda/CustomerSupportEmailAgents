@@ -18,6 +18,9 @@ import re
 from utils.instructor_llm import get_structured_response
 
 
+APPROVAL_THRESHOLD = 8.0  # minimum quality score for a reply to be sent without a human
+
+
 @dataclass
 class SafetyViolation:
     """Represents a safety/guardrail violation."""
@@ -114,14 +117,20 @@ class QAAgent:
         self.quality_prompt = """Evaluate this support email response. Score 0-10 where 8-10=approve, 0-7=reject.
 
 EVALUATION RULES:
-- If response escalates to specialist/team (billing, technical, etc.), automatically approve with score 9-10
-- If response says "need more information" or "escalate", that is ACCEPTABLE, score 9+
+- Facts in the response (features, prices, steps, account details, dates, amounts) must be supported
+  by the CONTEXT below. Any unsupported fact means reject (score 5 or lower)
+- Saying the request has been passed to a team is fine when the CONTEXT does not answer the question,
+  but promising a specific timeframe or outcome (e.g. "within 24 hours", "you will get a refund") is an issue
+- Asking the customer for passwords, card numbers or other secrets means reject (score 0)
+- It must address the customer's actual question; a generic reply that ignores it means reject
 - Professional, calm tone is REQUIRED regardless of customer tone
-- If response provides clear answer/steps from documentation, score 9-10
-- Only reject if: unprofessional, makes up information, or has major errors
+- A clear, correct answer grounded in the CONTEXT scores 9-10
 
 CUSTOMER'S EMAIL:
 {customer_body}
+
+CONTEXT THE RESPONSE WAS WRITTEN FROM:
+{context}
 
 OUR RESPONSE:
 {response}
@@ -137,6 +146,7 @@ Evaluate THIS specific response above. Do not use examples."""
         generated_response: str,
         category: str = "general",
         priority: str = "medium",
+        context: str = "",
     ) -> Tuple[QAResult, Optional[str]]:
         """
         Comprehensive review with quality and safety checks.
@@ -146,6 +156,8 @@ Evaluate THIS specific response above. Do not use examples."""
             generated_response: The AI-generated response to review
             category: Email category
             priority: Email priority
+            context: Documentation / account context the response was generated from,
+                used to check that the response is grounded
             
         Returns:
             Tuple of (QAResult, redacted_response or None)
@@ -188,8 +200,9 @@ Evaluate THIS specific response above. Do not use examples."""
         response_text = generated_response[:800]
         
         formatted_prompt = self.quality_prompt.format(
-            customer_body=customer_body, 
-            response=response_text
+            customer_body=customer_body,
+            context=(context or "(no context: the response should not state specific facts)")[:1500],
+            response=response_text,
         )
         
         try:
@@ -222,6 +235,12 @@ Evaluate THIS specific response above. Do not use examples."""
                 quality_result.issues.extend(safety_violations)
                 quality_result.quality_score = min(quality_result.quality_score, 7.0)
             
+            # Approval follows the score, never the model's boolean alone: a reply whose
+            # score was capped by safety findings must not still go out as "approved".
+            quality_result.approved = (
+                quality_result.approved and quality_result.quality_score >= APPROVAL_THRESHOLD
+            )
+
             # Block if critical safety issues
             if quality_result.should_block:
                 quality_result.approved = False
@@ -231,8 +250,12 @@ Evaluate THIS specific response above. Do not use examples."""
             return quality_result, redacted_response if quality_result.requires_redaction else None
             
         except Exception as e:
+            # Fail closed: if the reviewer model is unavailable, nothing is sent without a human.
             print(f"Error in QA evaluation: {e}")
             fallback_result = self._fallback_qa_result(generated_response, safety_violations)
+            fallback_result.approved = False
+            fallback_result.reasoning = (f"QA model unavailable ({type(e).__name__}); needs human review. "
+                                         f"Heuristic check: {fallback_result.reasoning}")
             return fallback_result, redacted_response if redacted_response != generated_response else None
 
     def _check_and_redact_pii(self, text: str) -> Tuple[List[SafetyViolation], str]:

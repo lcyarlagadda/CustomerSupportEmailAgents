@@ -148,15 +148,23 @@ Customer Email:
 Subject: {subject}
 Body: {body}
 
+Account and documentation context:
+{context}
+
 {format_instructions}
 
 SPECIFIC INSTRUCTIONS:
-- Acknowledge their billing concern and sincerely apologize for any inconvenience
-- Explain that billing matters require direct database access and specialist review
-- Assure them you are escalating to the billing team who will contact them within 24 hours with a resolution
-- Never attempt to look up account details, process refunds, or make billing promises
-- Stay empathetic and reassuring
-- Keep response 150-250 words
+- Acknowledge their billing concern
+- If the context contains CUSTOMER ACCOUNT INFORMATION, answer factual questions (what a charge
+  was for, plan, price, next billing date, usage) directly from it. Quote only values that appear
+  in the context; never invent amounts or dates
+- If no account information is present, say you could not find an account for this email address
+  and ask them to write from the email address on their account. Do not reveal or guess details
+- Refunds, disputed or duplicate charges, failed payments and cancellations need a person: say the
+  request has been passed to the billing team. Do not promise a timeframe or an outcome
+- Never ask for card numbers, passwords or other secrets
+- Stay empathetic and clear
+- Keep response 120-220 words
 
 Write ONLY the email body (no signature):""",
             
@@ -480,12 +488,12 @@ Return ONLY the sub-questions, one per line:"""
         if category:
             category_map = {
                 "technical_support": "technical",
-                "product_inquiry": "general",
+                "product_inquiry": None,  # product questions span every doc (pricing, features, integrations)
                 "billing": "billing",
                 "integration": "integration",
             }
             doc_category = category_map.get(category, category)
-            filter_dict = {"category": doc_category}
+            filter_dict = {"category": doc_category} if doc_category else None
         
         # Step 3: Retrieve documents
         initial_k = k * 3 if self.use_reranking and self.reranker else k
@@ -559,12 +567,12 @@ Return ONLY the sub-questions, one per line:"""
                 if category:
                     category_map = {
                         "technical_support": "technical",
-                        "product_inquiry": "general",
+                        "product_inquiry": None,  # product questions span every doc (pricing, features, integrations)
                         "billing": "billing",
                         "integration": "integration",
                     }
                     doc_category = category_map.get(category, category)
-                    filter_dict = {"category": doc_category}
+                    filter_dict = {"category": doc_category} if doc_category else None
                 
                 # Retrieve
                 try:
@@ -649,7 +657,8 @@ Return ONLY the sub-questions, one per line:"""
         email_data: Dict[str, Any],
         category: str,
         context: Optional[str] = None,
-        context_docs: Optional[List[Dict[str, Any]]] = None
+        context_docs: Optional[List[Dict[str, Any]]] = None,
+        revision_feedback: Optional[str] = None,
     ) -> str:
         """
         Generate a complete email response.
@@ -659,6 +668,8 @@ Return ONLY the sub-questions, one per line:"""
             category: Email category
             context: Optional pre-formatted context string
             context_docs: Optional list of retrieved documents (will be formatted)
+            revision_feedback: Reviewer feedback on a previous draft; when given, the
+                response is rewritten to address it
             
         Returns:
             Generated email response (without signature)
@@ -676,7 +687,8 @@ Return ONLY the sub-questions, one per line:"""
             # Format documents into context
             context_text = self._format_context_from_docs(context_docs)
         else:
-            context_text = "No additional context provided. Use your general knowledge of TaskFlow Pro."
+            context_text = ("No relevant documentation was found. Do not guess features, prices or steps: "
+                            "say you are checking with the team and will follow up.")
         
         # Format prompt with data
         if "{format_instructions}" in prompt:
@@ -695,6 +707,13 @@ Return ONLY the sub-questions, one per line:"""
                 context=context_text,
             )
         
+        if revision_feedback:
+            formatted_prompt += (
+                "\n\nA quality reviewer rejected your previous draft. Write a new reply that "
+                "fixes every point below. Do not repeat the previous draft's mistakes.\n"
+                f"{revision_feedback}\n"
+            )
+
         # Generate response
         raw_response = self.llm.invoke(formatted_prompt)
         

@@ -33,7 +33,7 @@ Classify the email into ONE of these categories:
 CLASSIFICATION RULES:
 1. technical_support: Login issues, bugs, errors, password resets, sync problems, data issues (will use documentation to help)
 2. product_inquiry: Questions about features, pricing, plans, how things work (will answer from documentation)
-3. billing: Payment issues, subscription problems, refunds, invoices (ALWAYS escalated to human - no database access)
+3. billing: Charges, payments, subscriptions, plans on the customer's own account, refunds, invoices (answered from the customer's account record; refunds and disputes go to a human)
 4. feature_request: Suggestions for new features or improvements (saved for review, no response needed)
 5. feedback: Praise, complaints, general comments about the product (saved for review, no response needed)
 6. unrelated: Spam, marketing, completely off-topic (skipped entirely)

@@ -192,68 +192,60 @@ class SupportWorkflow:
             else:
                 print(f"[Workflow] Customer not found in database, falling back to documentation")
 
-        # For product inquiries, use RAG heavily
-        if category == "product_inquiry":
-            # Quick answer for feedback/feature requests (no retrieval needed)
-            response_result = self.response_agent.generate_response(
-                email_data={"sender": email.sender, "subject": email.subject, "body": email.body},
-                category=category,
-                context=None
-            )
-            state["rag_context"] = response_result
-            state["rag_sources"] = []
+        # Every category that reaches this node is answered from retrieved documentation.
+        # (Product inquiries used to skip retrieval: a reply was generated with no context
+        # and then passed off as "context" for a second generation.)
+        # Use parallel retrieval for subject and body separately (faster)
+        if self.use_parallel:
+            tasks = [
+                {
+                    "func": self.response_agent.retrieve_context,
+                    "args": (email.subject,),
+                    "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
+                },
+                {
+                    "func": self.response_agent.retrieve_context,
+                    "args": (email.body,),
+                    "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
+                },
+            ]
+            results = self.parallel_executor.run_parallel(tasks)
+            
+            # Extract query info
+            if results[0]:
+                enhanced_queries["subject"] = results[0][0].get("query_info", {})
+            if results[1]:
+                enhanced_queries["body"] = results[1][0].get("query_info", {})
+            
+            # Combine results
+            docs = results[0] + results[1]
+            # Remove duplicates by content
+            seen = set()
+            unique_docs = []
+            for doc in docs:
+                if doc["content"] not in seen:
+                    seen.add(doc["content"])
+                    unique_docs.append(doc)
+            docs = unique_docs[:2]  # Keep top 2
         else:
-            # Use parallel retrieval for subject and body separately (faster)
-            if self.use_parallel:
-                tasks = [
-                    {
-                        "func": self.response_agent.retrieve_context,
-                        "args": (email.subject,),
-                        "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
-                    },
-                    {
-                        "func": self.response_agent.retrieve_context,
-                        "args": (email.body,),
-                        "kwargs": {"k": 1, "category": category, "email_subject": email.subject},
-                    },
-                ]
-                results = self.parallel_executor.run_parallel(tasks)
-                
-                # Extract query info
-                if results[0]:
-                    enhanced_queries["subject"] = results[0][0].get("query_info", {})
-                if results[1]:
-                    enhanced_queries["body"] = results[1][0].get("query_info", {})
-                
-                # Combine results
-                docs = results[0] + results[1]
-                # Remove duplicates by content
-                seen = set()
-                unique_docs = []
-                for doc in docs:
-                    if doc["content"] not in seen:
-                        seen.add(doc["content"])
-                        unique_docs.append(doc)
-                docs = unique_docs[:2]  # Keep top 2
-            else:
-                docs = self.response_agent.retrieve_context(
-                    email.subject + " " + email.body,
-                    k=2,
-                    category=category,
-                    email_subject=email.subject
-                )
-                
-                # Extract query info
-                if docs:
-                    enhanced_queries["combined"] = docs[0].get("query_info", {})
-
+            docs = self.response_agent.retrieve_context(
+                email.subject + " " + email.body,
+                k=2,
+                category=category,
+                email_subject=email.subject
+            )
+            
+            # Extract query info
             if docs:
-                context = "\n\n".join([doc["content"] for doc in docs])
-                state["rag_context"] = context
-                state["rag_sources"] = docs
-            else:
-                state["rag_context"] = ""
-                state["rag_sources"] = []
+                enhanced_queries["combined"] = docs[0].get("query_info", {})
+
+        if docs:
+            context = "\n\n".join([doc["content"] for doc in docs])
+            state["rag_context"] = context
+            state["rag_sources"] = docs
+        else:
+            state["rag_context"] = ""
+            state["rag_sources"] = []
         
         # Store enhanced queries in state
         state["enhanced_queries"] = enhanced_queries
@@ -360,13 +352,23 @@ Extracted feedback/feature:"""
         return state
 
     def generate_response(self, state: SupportState) -> SupportState:
-        """Generate email response (with caching support)."""
-        revision_count = state.get("revision_count", 0)
+        """Generate email response (with caching support).
+
+        A second or later pass through this node is a revision: it is counted here (a
+        LangGraph router cannot update state) and the QA feedback is fed back in.
+        """
         email = state["email"]
         category = state["category"]
+        revision_feedback = None
+        if state.get("draft_response"):
+            state["revision_count"] = state.get("revision_count", 0) + 1
+            revision_feedback = self._format_revision_feedback(state)
+        revision_count = state.get("revision_count", 0)
 
-        # Check cache first (only for first attempt, not revisions)
-        if revision_count == 0 and self.use_cache:
+        # Check cache first (only for first attempt, not revisions). Replies built from a
+        # customer's own account data are never served from the cache: a fuzzy match could
+        # hand one customer's billing details to another.
+        if revision_count == 0 and self.use_cache and not self._uses_customer_data(state):
             cached = self.response_cache.get(
                 email_subject=email.subject,
                 email_body=email.body,
@@ -389,13 +391,22 @@ Extracted feedback/feature:"""
 
         # Generate response
         response = self.response_agent.generate_response(
-            email_data=email_data, category=category, context=context
+            email_data=email_data, category=category, context=context,
+            revision_feedback=revision_feedback,
         )
 
         final_response = self.response_agent.add_signature(response)
         state["draft_response"] = final_response
 
         return state
+
+    @staticmethod
+    def _format_revision_feedback(state: SupportState) -> str:
+        lines = [f"Previous draft:\n{state.get('draft_response', '')}", "Issues:"]
+        lines += [f"- {issue}" for issue in state.get("qa_issues") or []] or ["- (none listed)"]
+        lines.append("Suggestions:")
+        lines += [f"- {tip}" for tip in state.get("qa_suggestions") or []] or ["- (none listed)"]
+        return "\n".join(lines)
 
     def quality_check(self, state: SupportState) -> SupportState:
         """Perform comprehensive quality and safety check."""
@@ -410,6 +421,7 @@ Extracted feedback/feature:"""
             generated_response=state["draft_response"],
             category=state["category"],
             priority=state["priority"],
+            context=state.get("rag_context", ""),
         )
 
         # Store QA results
@@ -443,8 +455,10 @@ Extracted feedback/feature:"""
             state["final_response"] = state["draft_response"]
             state["status"] = "completed_approved"
 
-            # Cache the approved response for future use
-            if self.use_cache and state.get("revision_count", 0) == 0:
+            # Cache the approved response for future use. Only documentation-grounded replies
+            # are cacheable; personalized replies (customer database context) are not.
+            if (self.use_cache and state.get("revision_count", 0) == 0
+                    and not self._uses_customer_data(state)):
                 email = state["email"]
                 self.response_cache.set(
                     email_subject=email.subject,
@@ -462,6 +476,14 @@ Extracted feedback/feature:"""
             state["status"] = "requires_manual_review"
 
         return state
+
+    @staticmethod
+    def _uses_customer_data(state: SupportState) -> bool:
+        """True if the reply was (or will be) built from a customer's account record."""
+        return any(
+            isinstance(src, dict) and src.get("type") == "database"
+            for src in state.get("rag_sources") or []
+        )
 
     # Routing functions
 
@@ -482,15 +504,15 @@ Extracted feedback/feature:"""
         if state["qa_approved"]:
             return "approved"
 
-        # Check if we can revise
-        revision_count = state.get("revision_count", 0)
-        max_revisions = state.get("max_revisions", 0)
-
-        if revision_count < max_revisions:
-            state["revision_count"] = revision_count + 1
-            return "revise"
-        else:
+        # Responses blocked by safety checks go to a human, never to a rewrite.
+        if state.get("status") == "requires_manual_review":
             return "reject"
+
+        # Routers must not mutate state (LangGraph discards it); generate_response
+        # increments revision_count when it produces a revision.
+        if state.get("revision_count", 0) < state.get("max_revisions", 0):
+            return "revise"
+        return "reject"
 
     # Main execution
 

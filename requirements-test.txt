@@ -1,0 +1,5 @@
+# Light dependencies for the offline test suite (no LLM, Gmail or vector store needed)
+langgraph==0.2.45
+langchain-core==0.3.15
+pydantic==2.9.2
+pytest>=8.0
